@@ -2,9 +2,14 @@
 
 import { useState, useEffect } from "react";
 import ProgressiveForm, { type Step } from "./ProgressiveForm";
+import {
+  findUser, createUser, verifyPassword, setSession, saveUser, type Session,
+} from "@/lib/auth";
+import { isPlatformAuthAvailable, registerPasskey, authenticatePasskey } from "@/lib/webauthn";
 
-// Try demo@example.com or user@test.com to trigger sign-in mode
-const KNOWN = new Set(["demo@example.com", "user@test.com"]);
+interface Props {
+  onAuth: (session: Session, isNew: boolean) => void;
+}
 
 const FingerprintIcon = () => (
   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
@@ -15,7 +20,7 @@ const FingerprintIcon = () => (
   </svg>
 );
 
-export default function AuthCard() {
+export default function AuthCard({ onAuth }: Props) {
   const [step, setStep] = useState<Step>("email");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -26,52 +31,62 @@ export default function AuthCard() {
   const [rememberMe, setRememberMe] = useState(true);
   const [biometric, setBiometric] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
 
-  useEffect(() => {
-    void (async () => {
-      if (window.PublicKeyCredential) {
-        const ok = await PublicKeyCredential
-          .isUserVerifyingPlatformAuthenticatorAvailable()
-          .catch(() => false);
-        setBiometric(ok);
-      }
-    })();
-  }, []);
+  useEffect(() => { isPlatformAuthAvailable().then(setBiometric); }, []);
 
   const proceed = async () => {
-    if (step === "email") {
-      setLoading(true);
-      await new Promise<void>(r => setTimeout(r, 380));
-      setLoading(false);
-      setStep(KNOWN.has(email.toLowerCase()) ? "signin" : "signup");
-      return;
-    }
-    console.log({ step, email, password, firstName, lastName, school, rememberMe });
-  };
-
-  const biometricAuth = async () => {
+    setError("");
+    setLoading(true);
     try {
-      const cred = await navigator.credentials.get({
-        publicKey: {
-          challenge: crypto.getRandomValues(new Uint8Array(32)),
-          timeout: 60000,
-          userVerification: "required",
-          rpId: window.location.hostname,
-        },
-      });
-      console.log("biometric auth", cred);
-    } catch { /* user cancelled */ }
+      if (step === "email") {
+        setStep(findUser(email) ? "signin" : "signup");
+        return;
+      }
+      if (step === "signin") {
+        const user = findUser(email);
+        if (!user) { setError("No account found for this email."); return; }
+        if (!(await verifyPassword(user, password))) { setError("Incorrect password."); return; }
+        onAuth(setSession(user), false);
+        return;
+      }
+      // signup
+      if (findUser(email)) { setError("Already registered — sign in instead."); setStep("signin"); return; }
+      let user = await createUser({ email, firstName, lastName, school, password });
+      if (biometric) {
+        try {
+          const credId = await registerPasskey(email, `${firstName} ${lastName}`);
+          const updated = { ...user, credentialId: credId };
+          saveUser(updated);
+          user = updated;
+        } catch { /* user skipped the biometric prompt */ }
+      }
+      onAuth(setSession(user), true);
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const title =
-    step === "signin" ? "Welcome back." :
-    step === "signup" ? "Create account." :
-    "Sign in.";
+  const biometricSignIn = async () => {
+    setError("");
+    const targetUser = step === "signin" ? findUser(email) : null;
+    const result = await authenticatePasskey(targetUser?.credentialId ?? undefined);
+    if (!result) { setError("Biometric sign-in failed or was cancelled."); return; }
+    const resolvedEmail = result === "ok" ? email : result;
+    const user = findUser(resolvedEmail);
+    if (!user) { setError("No account linked to this passkey."); return; }
+    onAuth(setSession(user), false);
+  };
 
-  const subtitle =
-    step === "email" ? "Enter your email to continue." :
-    step === "signin" ? "Enter your password to sign in." :
-    "Fill in your details to get started.";
+  // Show biometric at email step (discoverable) or signin step (if user has a passkey)
+  const showBiometric = biometric && (
+    step === "email" || (step === "signin" && !!findUser(email)?.credentialId)
+  );
+
+  const title = step === "signin" ? "Welcome back." : step === "signup" ? "Create account." : "Sign in.";
+  const subtitle = step === "email" ? "Enter your email to continue."
+    : step === "signin" ? "Enter your password to sign in."
+    : "Fill in your details to get started.";
 
   return (
     <div className="w-full max-w-sm bg-zinc-50 border border-zinc-200 rounded-2xl p-8 shadow-sm">
@@ -90,20 +105,21 @@ export default function AuthCard() {
           onTogglePassword={() => setShowPassword(p => !p)}
           onToggleRemember={() => setRememberMe(p => !p)}
         />
+        {error && <p className="mt-3 text-xs font-mono text-red-500">{error}</p>}
         <button type="submit" disabled={!email.includes("@") || loading}
           className="mt-4 w-full bg-zinc-900 text-zinc-50 text-sm font-mono py-2.5 rounded-lg hover:bg-zinc-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">
-          {loading ? "Checking…" : step === "email" ? "Continue →" : step === "signin" ? "Sign in" : "Create account"}
+          {loading ? "Please wait…" : step === "email" ? "Continue →" : step === "signin" ? "Sign in" : "Create account"}
         </button>
       </form>
 
-      {biometric && step !== "signup" && (
+      {showBiometric && (
         <>
           <div className="flex items-center gap-2 my-4">
             <div className="h-px flex-1 bg-zinc-200" />
             <span className="text-xs font-mono text-zinc-400">or</span>
             <div className="h-px flex-1 bg-zinc-200" />
           </div>
-          <button type="button" onClick={() => void biometricAuth()}
+          <button type="button" onClick={() => void biometricSignIn()}
             className="w-full flex items-center justify-center gap-2 border border-zinc-300 text-zinc-600 text-sm font-mono py-2.5 rounded-lg hover:bg-zinc-100 transition-colors">
             <FingerprintIcon /> Sign in with Face ID / Touch ID
           </button>
@@ -111,7 +127,7 @@ export default function AuthCard() {
       )}
 
       {step !== "email" && (
-        <button type="button" onClick={() => { setStep("email"); setPassword(""); }}
+        <button type="button" onClick={() => { setStep("email"); setPassword(""); setError(""); }}
           className="mt-4 w-full text-center text-xs font-mono text-zinc-400 hover:text-zinc-600 transition-colors">
           ← Use a different email
         </button>
